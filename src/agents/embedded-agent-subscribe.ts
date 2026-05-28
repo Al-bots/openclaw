@@ -7,6 +7,7 @@ import { emitAgentEvent } from "../infra/agent-events.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import type { InlineCodeState } from "../markdown/code-spans.js";
 import { buildCodeSpanIndex, createInlineCodeState } from "../markdown/code-spans.js";
+import type { FenceScanState } from "../markdown/fences.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { findFinalTagMatches } from "../shared/text/final-tags.js";
 import { hasOrphanReasoningCloseBoundary } from "../shared/text/reasoning-tags.js";
@@ -93,6 +94,21 @@ function splitTrailingBlockTagFragment(
   return {
     text: text.slice(0, fragmentStart),
     pendingTagFragment: fragment,
+  };
+}
+
+function splitTrailingFenceFragment(
+  text: string,
+  startsAtLineStart: boolean,
+): { text: string; pendingFenceFragment?: string } {
+  const lineStart = text.lastIndexOf("\n") + 1;
+  const line = text.slice(lineStart);
+  if ((!startsAtLineStart && lineStart === 0) || !/^(?: {0,3})(?:`+|~+)$/.test(line)) {
+    return { text };
+  }
+  return {
+    text: text.slice(0, lineStart),
+    pendingFenceFragment: line,
   };
 }
 
@@ -279,10 +295,22 @@ export function subscribeEmbeddedAgentSession(params: SubscribeEmbeddedAgentSess
     state.blockState.thinking = false;
     state.blockState.final = false;
     state.blockState.inlineCode = createInlineCodeState();
+    state.blockState.fence = undefined;
+    state.blockState.reasoningInlineCode = undefined;
+    state.blockState.reasoningFence = undefined;
+    state.blockState.finalInlineCode = undefined;
+    state.blockState.finalFence = undefined;
+    state.blockState.pendingFenceFragment = undefined;
     state.blockState.pendingTagFragment = undefined;
     state.partialBlockState.thinking = false;
     state.partialBlockState.final = false;
     state.partialBlockState.inlineCode = createInlineCodeState();
+    state.partialBlockState.fence = undefined;
+    state.partialBlockState.reasoningInlineCode = undefined;
+    state.partialBlockState.reasoningFence = undefined;
+    state.partialBlockState.finalInlineCode = undefined;
+    state.partialBlockState.finalFence = undefined;
+    state.partialBlockState.pendingFenceFragment = undefined;
     state.partialBlockState.pendingTagFragment = undefined;
     state.lastStreamedAssistant = undefined;
     state.lastStreamedAssistantCleaned = undefined;
@@ -614,37 +642,81 @@ export function subscribeEmbeddedAgentSession(params: SubscribeEmbeddedAgentSess
       thinking: boolean;
       final: boolean;
       inlineCode?: InlineCodeState;
+      fence?: FenceScanState;
+      reasoningInlineCode?: InlineCodeState;
+      reasoningFence?: FenceScanState;
+      finalInlineCode?: InlineCodeState;
+      finalFence?: FenceScanState;
+      pendingFenceFragment?: string;
       pendingTagFragment?: string;
     },
     options?: { final?: boolean },
   ): string => {
-    const input = `${state.pendingTagFragment ?? ""}${text}`;
+    const input = `${state.pendingFenceFragment ?? ""}${state.pendingTagFragment ?? ""}${text}`;
+    state.pendingFenceFragment = undefined;
     state.pendingTagFragment = undefined;
     if (!input) {
       return text;
     }
 
+    const { text: fenceInput, pendingFenceFragment } = options?.final
+      ? { text: input, pendingFenceFragment: undefined }
+      : splitTrailingFenceFragment(input, state.fence?.atLineStart ?? true);
+    state.pendingFenceFragment = pendingFenceFragment;
+    if (!fenceInput) {
+      return "";
+    }
+
     const inlineStateStart = state.inlineCode ?? createInlineCodeState();
-    const initialCodeSpans = buildCodeSpanIndex(input, inlineStateStart);
+    const fenceStateStart = state.fence;
+    const initialCodeSpans = buildCodeSpanIndex(fenceInput, inlineStateStart, fenceStateStart);
     const { text: scanText, pendingTagFragment } = options?.final
-      ? { text: input, pendingTagFragment: undefined }
-      : splitTrailingBlockTagFragment(input, initialCodeSpans.isInside);
+      ? { text: fenceInput, pendingTagFragment: undefined }
+      : splitTrailingBlockTagFragment(fenceInput, initialCodeSpans.isInside);
     state.pendingTagFragment = pendingTagFragment;
     if (!scanText) {
       return "";
     }
-    const codeSpans = buildCodeSpanIndex(scanText, inlineStateStart);
+    const codeSpans = buildCodeSpanIndex(scanText, inlineStateStart, fenceStateStart);
 
     let processed = "";
     THINKING_TAG_SCAN_RE.lastIndex = 0;
     let lastIndex = 0;
+    let lastCodeIndex = 0;
     let inThinking = state.thinking;
+    // Hidden reasoning has its own code state: malformed hidden fences must not
+    // mark later visible text as code, but literal close tags there stay hidden.
+    let hiddenInlineState: InlineCodeState = state.reasoningInlineCode
+      ? { ...state.reasoningInlineCode }
+      : createInlineCodeState();
+    let hiddenFenceState: FenceScanState | undefined = state.reasoningFence?.open
+      ? { atLineStart: state.reasoningFence.atLineStart, open: { ...state.reasoningFence.open } }
+      : state.reasoningFence
+        ? { atLineStart: state.reasoningFence.atLineStart }
+        : undefined;
+    const advanceHiddenCodeState = (segment: string) => {
+      if (!segment) {
+        return;
+      }
+      const next = buildCodeSpanIndex(segment, hiddenInlineState, hiddenFenceState);
+      hiddenInlineState = next.inlineState;
+      hiddenFenceState = next.fenceState;
+    };
     for (const match of scanText.matchAll(THINKING_TAG_SCAN_RE)) {
       const idx = match.index ?? 0;
-      if (codeSpans.isInside(idx)) {
+      const isClose = match[1] === "/";
+      if (inThinking) {
+        advanceHiddenCodeState(scanText.slice(lastCodeIndex, idx));
+      }
+      const isInsideHiddenCode =
+        inThinking && (hiddenInlineState.open || Boolean(hiddenFenceState?.open));
+      lastCodeIndex = idx + match[0].length;
+      if ((!inThinking && codeSpans.isInside(idx)) || isInsideHiddenCode) {
+        if (inThinking) {
+          advanceHiddenCodeState(match[0]);
+        }
         continue;
       }
-      const isClose = match[1] === "/";
       if (!inThinking) {
         if (isClose) {
           const afterIndex = idx + match[0].length;
@@ -659,21 +731,33 @@ export function subscribeEmbeddedAgentSession(params: SubscribeEmbeddedAgentSess
           continue;
         }
         processed += scanText.slice(lastIndex, idx);
+        hiddenInlineState = createInlineCodeState();
+        hiddenFenceState = undefined;
       }
       inThinking = !isClose;
+      if (!inThinking) {
+        hiddenInlineState = createInlineCodeState();
+        hiddenFenceState = undefined;
+      }
       lastIndex = idx + match[0].length;
+    }
+    if (inThinking) {
+      advanceHiddenCodeState(scanText.slice(lastCodeIndex));
     }
     if (!inThinking) {
       processed += scanText.slice(lastIndex);
     }
     state.thinking = inThinking;
+    state.reasoningInlineCode = inThinking ? hiddenInlineState : undefined;
+    state.reasoningFence = inThinking ? hiddenFenceState : undefined;
 
     // If enforcement is disabled, we still strip the tags themselves to prevent
     // hallucinations (e.g. Minimax copying the style) from leaking, but we
     // do not enforce buffering/extraction logic.
-    const finalCodeSpans = buildCodeSpanIndex(processed, inlineStateStart);
+    const finalCodeSpans = buildCodeSpanIndex(processed, inlineStateStart, fenceStateStart);
     if (!params.enforceFinalTag) {
       state.inlineCode = finalCodeSpans.inlineState;
+      state.fence = finalCodeSpans.fenceState;
       return stripFinalTagsOutsideCodeSpans(processed, finalCodeSpans.isInside);
     }
 
@@ -722,13 +806,26 @@ export function subscribeEmbeddedAgentSession(params: SubscribeEmbeddedAgentSess
     // we have seen a <final> tag. Otherwise, we leak "thinking out loud" text
     // (e.g. "**Locating Manulife**...") that the model emitted without <think> tags.
     if (!everInFinal) {
+      state.inlineCode = finalCodeSpans.inlineState;
+      state.fence = finalCodeSpans.fenceState;
+      state.finalInlineCode = undefined;
+      state.finalFence = undefined;
       return "";
     }
 
     // Hardened Cleanup: Remove any remaining <final> tags that might have been
     // missed (e.g. nested tags or hallucinations) to prevent leakage.
-    const resultCodeSpans = buildCodeSpanIndex(result, inlineStateStart);
-    state.inlineCode = resultCodeSpans.inlineState;
+    const finalResultInlineStateStart = state.finalInlineCode ?? createInlineCodeState();
+    const finalResultFenceStateStart = state.finalFence;
+    const resultCodeSpans = buildCodeSpanIndex(
+      result,
+      finalResultInlineStateStart,
+      finalResultFenceStateStart,
+    );
+    state.inlineCode = finalCodeSpans.inlineState;
+    state.fence = finalCodeSpans.fenceState;
+    state.finalInlineCode = inFinal ? resultCodeSpans.inlineState : undefined;
+    state.finalFence = inFinal ? resultCodeSpans.fenceState : undefined;
     return stripFinalTagsOutsideCodeSpans(result, resultCodeSpans.isInside);
   };
 
