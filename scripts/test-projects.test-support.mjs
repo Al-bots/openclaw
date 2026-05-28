@@ -2030,6 +2030,22 @@ export function resolveParallelFullSuiteConcurrency(specCount, env, hostInfo) {
   return Math.min(resolveLocalFullSuiteProfile(env, hostInfo).shardParallelism, specCount);
 }
 
+export function formatLocalBroadVitestRunHint(params) {
+  const { concurrency, env = process.env, scope, shardCount, vitestMaxWorkers } = params;
+  if (isCiLikeEnv(env) || shardCount <= 1) {
+    return [];
+  }
+  const workerDetail =
+    env.OPENCLAW_VITEST_MAX_WORKERS || env.OPENCLAW_TEST_WORKERS
+      ? "explicit Vitest worker budget"
+      : `${vitestMaxWorkers} Vitest worker${vitestMaxWorkers === 1 ? "" : "s"} per shard`;
+  return [
+    `[test] broad local ${scope} requested: ${shardCount} Vitest shards with parallelism ${concurrency} (${workerDetail}).`,
+    "[test] routine local proof should start with `pnpm test:changed` or `pnpm test <path-or-filter>`.",
+    "[test] Codex worktrees should use `node scripts/run-vitest.mjs <path-or-filter>` for tiny explicit-file proof; full suites stay noninteractive.",
+  ];
+}
+
 function sanitizeVitestCachePathSegment(value) {
   return (
     value

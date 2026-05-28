@@ -13,6 +13,7 @@ import {
   buildVitestArgs,
   buildVitestRunPlans,
   findUnmatchedExplicitTestTargets,
+  formatLocalBroadVitestRunHint,
   formatFailedShardDigest,
   listFullExtensionVitestProjectConfigs,
   orderFullSuiteSpecsForParallelRun,
@@ -1291,6 +1292,48 @@ describe("scripts/test-projects full-suite sharding", () => {
         },
       ),
     ).toBe(3);
+  });
+
+  it("formats a noninteractive hint for broad local test runs", () => {
+    expect(
+      formatLocalBroadVitestRunHint({
+        concurrency: 4,
+        env: {},
+        scope: "full-suite run",
+        shardCount: 12,
+        vitestMaxWorkers: 1,
+      }),
+    ).toEqual([
+      "[test] broad local full-suite run requested: 12 Vitest shards with parallelism 4 (1 Vitest worker per shard).",
+      "[test] routine local proof should start with `pnpm test:changed` or `pnpm test <path-or-filter>`.",
+      "[test] Codex worktrees should use `node scripts/run-vitest.mjs <path-or-filter>` for tiny explicit-file proof; full suites stay noninteractive.",
+    ]);
+  });
+
+  it("keeps broad local test hints out of CI", () => {
+    expect(
+      formatLocalBroadVitestRunHint({
+        concurrency: 4,
+        env: { CI: "true" },
+        scope: "full-suite run",
+        shardCount: 12,
+        vitestMaxWorkers: 1,
+      }),
+    ).toEqual([]);
+  });
+
+  it("formats the broad local test hint for serial full-suite scheduling", () => {
+    expect(
+      formatLocalBroadVitestRunHint({
+        concurrency: 1,
+        env: {},
+        scope: "full-suite run",
+        shardCount: 80,
+        vitestMaxWorkers: 1,
+      })[0],
+    ).toBe(
+      "[test] broad local full-suite run requested: 80 Vitest shards with parallelism 1 (1 Vitest worker per shard).",
+    );
   });
 
   it("keeps serial untargeted runs on aggregate shards", () => {

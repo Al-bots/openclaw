@@ -26,6 +26,7 @@ import {
   createVitestRunSpecs,
   findUnmatchedExplicitTestTargets,
   formatFailedShardDigest,
+  formatLocalBroadVitestRunHint,
   listFullExtensionVitestProjectConfigs,
   orderFullSuiteSpecsForParallelRun,
   parseTestProjectsArgs,
@@ -265,8 +266,22 @@ async function main() {
     isFullSuiteRun || isFullExtensionsProjectRun(runSpecs) || isExplicitParallelMultiConfigRun;
   if (isParallelShardRun) {
     const concurrency = resolveParallelFullSuiteConcurrency(runSpecs.length, baseEnv);
+    const localFullSuiteProfile = resolveLocalFullSuiteProfile(baseEnv);
+    const broadRunScope = isFullSuiteRun
+      ? "full-suite run"
+      : isFullExtensionsProjectRun(runSpecs)
+        ? "extension-suite run"
+        : "multi-config run";
+    for (const line of formatLocalBroadVitestRunHint({
+      concurrency,
+      env: baseEnv,
+      scope: broadRunScope,
+      shardCount: runSpecs.length,
+      vitestMaxWorkers: localFullSuiteProfile.vitestMaxWorkers,
+    })) {
+      console.error(line);
+    }
     if (concurrency > 1) {
-      const localFullSuiteProfile = resolveLocalFullSuiteProfile(baseEnv);
       const shardTimings = readShardTimings(process.cwd(), baseEnv);
       const parallelSpecs = applyDefaultParallelVitestWorkerBudget(
         applyParallelVitestCachePaths(orderFullSuiteSpecsForParallelRun(runSpecs, shardTimings), {
